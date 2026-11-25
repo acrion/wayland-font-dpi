@@ -8,6 +8,7 @@ setup() {
     CACHE="$BATS_TEST_TMPDIR/cache"
     STUBS="$BATS_TEST_TMPDIR/stubs"
     GSETTINGS_LOG="$BATS_TEST_TMPDIR/gsettings.log"
+    GSETTINGS_FACTOR="$BATS_TEST_TMPDIR/text-scaling-factor"
     SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/systemctl.log"
     USER_ENVIRONMENT="$BATS_TEST_TMPDIR/user-environment"
     DAEMON_LOG="$BATS_TEST_TMPDIR/daemon.log"
@@ -21,9 +22,26 @@ setup() {
     # instance on a noexec TMPDIR.
     export USER=tester XDG_CURRENT_DESKTOP=niri GSETTINGS_BACKEND=memory
 
-    # A stub records the gsettings calls instead of changing the desktop
-    # settings of whoever runs the tests.
-    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' "$GSETTINGS_LOG" > "$STUBS/gsettings"
+    # A stub records the gsettings calls rather than modifying the desktop
+    # settings of whoever runs the tests. It keeps the factor in a file,
+    # beginning with the schema default, and outputs it in the same manner
+    # that gsettings prints a double: 1.465 as 1.4650000000000001, and 1
+    # as 1.0. `GSETTINGS_NO_SCHEMA` causes it to fail just as gsettings does
+    # when the schema is not installed.
+    echo 1.0 > "$GSETTINGS_FACTOR"
+    export GSETTINGS_LOG GSETTINGS_FACTOR
+    cat > "$STUBS/gsettings" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GSETTINGS_LOG"
+if [ -n "${GSETTINGS_NO_SCHEMA:-}" ]; then
+    echo "No such schema “$2”" >&2
+    exit 1
+fi
+case "$1" in
+    get) awk '{ s = sprintf("%.17g", $1); if (s !~ /\./) s = s ".0"; print s }' "$GSETTINGS_FACTOR" ;;
+    set) printf '%s\n' "$4" > "$GSETTINGS_FACTOR" ;;
+esac
+STUB
     # The systemctl stub serves the systemd user environment from a file, so
     # the tests never query or change the real user manager.
     printf '#!/bin/sh\necho "$*" >> "%s"\n[ "$*" = "--user show-environment" ] && cat "%s" 2>/dev/null\nexit 0\n' \
@@ -126,6 +144,61 @@ publish_until_reprocessed() {
     publish $'DP-3 105.51 1920 1080\nDP-5 140.68 5120 2160\n'
 
     run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 1.465
+    [[ $output == *"<5>Applied GTK text-scaling factor 1.465"* ]]
+}
+
+# Releases of wayland-display-info up to 1.0.9 rewrite display-info with
+# every hotplug event, including monitor standby cycles occurring every few
+# seconds, and each rewrite set the factor anew and reported it as applied,
+# even though it had not changed. Later releases replace the file only when
+# its content changes, yet a pass frequently arrives at the factor already
+# in effect: the first one after login, and another one following a change
+# to a different output. gsettings returns 1.465 as 1.4650000000000001,
+# meaning the two values never match when compared as text.
+@test "an unchanged factor is neither set again nor reported as applied" {
+    publish $'DP-5 140.68 5120 2160\n'
+    session apply_scale
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<6>GTK text-scaling factor 1.465 already set"* ]]
+    [[ $output != *"Applied"* ]]
+    [[ $(grep -c '^set ' "$GSETTINGS_LOG") -eq 1 ]]
+}
+
+# The factor is computed to three decimal places, meaning the comparison
+# must distinguish between two factors that differ solely in the final
+# digit. 1.465 and 1.466 agree when rounded or truncated to two decimal
+# places, and a comparison at that level of precision would keep the old
+# factor and report it as already set.
+@test "a factor that differs only in the third decimal place is set and reported as applied" {
+    publish $'DP-5 140.68 5120 2160\n'
+    session apply_scale
+    publish $'DP-5 140.75 5120 2160\n'
+
+    run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 1.466
+    [[ $output == *"<5>Applied GTK text-scaling factor 1.466"* ]]
+}
+
+# The package does not depend on gsettings-desktop-schemas, which provides the
+# key, and without it gsettings get fails. With `set -e` enabled, an unguarded
+# read would end the daemon at every event and trigger systemd to restart it.
+# Without a current factor, there is no reference point for comparison, so
+# setting the new one is still attempted. Lacking the schema, gsettings set
+# fails too, so what this test can check is that the attempt is made and that
+# the daemon keeps running.
+@test "setting is still attempted when the current factor cannot be read, and the daemon keeps running" {
+    publish $'DP-5 140.68 5120 2160\n'
+
+    GSETTINGS_NO_SCHEMA=1 run session apply_scale
 
     [[ $status -eq 0 ]]
     applied 1.465

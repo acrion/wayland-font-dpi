@@ -34,8 +34,16 @@ usable_dpi() {
     [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( $(bc -l <<< "$1 > 0") ))
 }
 
+# gsettings keeps the factor as a double and prints it at full precision:
+# 1.465 is returned as 1.4650000000000001, and 1.000 as 1.0. awk reads
+# either spelling into the same double, so equality there means that setting
+# the factor would not change it.
+same_factor() {
+    awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 == b + 0) }'
+}
+
 apply_scale() {
-    local best_line dpi width height scale
+    local best_line dpi width height scale current
 
     # Choose line with highest pixel count (width×height)
     if [[ -r $CACHE_FILE ]]; then
@@ -63,6 +71,23 @@ apply_scale() {
     fi
 
     scale=$(bc -l <<< "scale=3; $dpi / $REFERENCE_DPI")
+
+    # The factor is set solely when it differs from the one currently in
+    # effect, as a pass frequently encounters the factor already in effect:
+    # the first one following login, one triggered by a change to another
+    # output, and, with wayland-display-info up to 1.0.9, one for every
+    # hotplug event, since those versions rewrite display-info even when its
+    # content remains unchanged. A currently active factor that cannot be
+    # retrieved, for instance because the schema is not installed, returns
+    # empty and is considered different, so setting the new factor is still
+    # attempted. Without the schema, this fails too, yet the daemon carries
+    # on.
+    current=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null) || true
+    if same_factor "$current" "$scale"; then
+        echo "<6>GTK text-scaling factor $scale already set (line: $best_line)"
+        return 0
+    fi
+
     gsettings set org.gnome.desktop.interface text-scaling-factor "$scale" 2>/dev/null || true
     echo "<5>Applied GTK text-scaling factor $scale (line: $best_line)"
 }

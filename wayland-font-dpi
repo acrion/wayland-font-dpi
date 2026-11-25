@@ -112,16 +112,21 @@ usable_dpi() {
 process_display_info() {
     local best_line dpi width height scale new_config
 
+    # display-info is absent until wayland-display-info writes it for the
+    # first time, such as during the initial boot following installation.
+    if [[ ! -r $CACHE_FILE ]]; then
+        echo "<6>Waiting for display-info to appear …"
+        return 0
+    fi
+
     # Pick the line with the largest pixel area (width × height) – usually the
     # internal panel on single‑screen laptops or the primary monitor on PCs.
-    if [[ -r $CACHE_FILE ]]; then
-        best_line=$(awk '{px=$3*$4; if(px>max){max=px; l=$0}} END{print l}' "$CACHE_FILE")
-    fi
+    best_line=$(awk '{px=$3*$4; if(px>max){max=px; l=$0}} END{print l}' "$CACHE_FILE")
 
     # display-info is read once, because wayland-display-info can replace it
     # between two reads. It is empty while no output is enabled.
     if [[ -z ${best_line:-} ]]; then
-        echo "<6>Waiting for display-info to appear …"
+        echo "<6>display-info lists no enabled output – keeping ${CONFIG_FILE}"
         return 0
     fi
 
@@ -140,10 +145,13 @@ process_display_info() {
     # Use bc for floating‑point arithmetic; keep three decimals.
     scale=$(bc -l <<< "scale=3; $dpi / $REFERENCE_DPI")
 
-    # The new content is assembled in a copy. Each hotplug event rewrites
-    # display-info, mostly without changing the selected display, and the
-    # environment file is replaced, and the session updated, only when the
-    # copy differs from it.
+    # The new content is constructed within a copy, and the environment file
+    # is replaced, and the session refreshed, solely when the copy differs
+    # from the existing one. A pass frequently reaches the content already
+    # present: the initial one following boot or login, one triggered by a
+    # change to a different output, and, with wayland-display-info up to
+    # 1.0.9, one for each hotplug event, as those versions rewrite
+    # display-info even when its content remains unchanged.
     new_config=$(mktemp)
     cat "$CONFIG_FILE" > "$new_config"
 

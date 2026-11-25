@@ -50,9 +50,13 @@ root_service() {
     [[ -s $SUDO_LOG ]]
 }
 
-# Every hotplug event rewrites display-info, including monitor standby cycles
-# that repeat every few seconds, and the service rewrote /etc/environment and
-# called sudo each time although nothing had changed.
+# wayland-display-info releases up to 1.0.9 rewrite display-info on every
+# hotplug event, including standby cycles of monitors that repeat every few
+# seconds, and the service rewrote /etc/environment and called sudo each
+# time, even when no changes had occurred. Subsequent versions update the
+# file only when the content changes, yet a pass often reaches the content
+# already in place: the first one after boot or login, and another when a
+# different output changes.
 @test "leaves an unchanged environment file alone and does not propagate again" {
     publish $'DP-5 140.68 5120 2160\n'
     root_service process_display_info
@@ -81,12 +85,29 @@ root_service() {
     [[ $(grep -c '^QT_SCALE_FACTOR=' "$CONFIG") -eq 1 ]]
 }
 
-@test "an empty display-info leaves the environment file alone" {
+# wayland-display-info writes an empty display-info when no output is enabled.
+# The service said it was awaiting the file's appearance, despite the file
+# already being present.
+@test "an empty display-info leaves the environment file alone and reports no enabled output" {
     publish ''
 
     run root_service process_display_info
 
     [[ $status -eq 0 ]]
+    [[ $output == *"<6>display-info lists no enabled output – keeping $CONFIG"* ]]
+    [[ $output != *"Waiting for display-info"* ]]
+    [[ $(cat "$CONFIG") == 'EDITOR=vim' ]]
+    [[ ! -e $SUDO_LOG ]]
+}
+
+# Only a display-info that has not yet come into existence is awaited. The file
+# remains missing until wayland-display-info writes it for the first time, for
+# example during the initial boot following installation.
+@test "a missing display-info is waited for" {
+    run root_service process_display_info
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<6>Waiting for display-info to appear"* ]]
     [[ $(cat "$CONFIG") == 'EDITOR=vim' ]]
     [[ ! -e $SUDO_LOG ]]
 }
