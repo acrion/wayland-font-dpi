@@ -144,7 +144,7 @@ is_cosmic() {
 }
 
 main() {
-    local desktop
+    local desktop events line file
 
     # Don't run for display manager users
     [[ ${USER:-} =~ ^(lightdm|gdm|sddm)$ ]] && exit 0
@@ -160,17 +160,52 @@ main() {
 
     # Wait until wayland-display-info produced the cache file
     until [[ -r $CACHE_FILE ]]; do sleep 1; done
+
+    # The watch is established prior to the initial reading of display-info,
+    # ensuring no replacement can slip in between undetected. Starting from
+    # 1.0.10, wayland-display-info replaces the file only when its content
+    # undergoes a change, meaning a missed replacement would leave the old
+    # factor until the next genuine modification. Once the watch is active,
+    # inotifywait communicates this via a line written to stderr, and since
+    # stderr is merged into the event stream, that line precedes every event.
+    #
+    # Of what inotifywait outputs before that line, the phrase "Setting up
+    # watches." is dropped, and any additional content, such as a complaint
+    # regarding a watch that cannot be established, is forwarded to stderr. If
+    # a later release words that line differently, the first event still
+    # demonstrates equally well that the watch is active. An event line begins
+    # with the cache directory and is not forwarded, because no event is (see
+    # below), and the first pass accounts for the change it reports.
+    exec {events}< <(
+        inotifywait -m -e close_write,create,move --format '%w %e %f' "$CACHE_DIR" 2>&1
+    )
+    while IFS= read -r -u "$events" line; do
+        [[ $line == "Watches established." || $line == "$CACHE_DIR/ "* ]] && break
+        [[ $line == "Setting up watches." ]] || printf '%s\n' "$line" >&2
+    done
+
     apply_scale
 
-    # Monitor file for changes
-    while read -r _ _ file; do
+    # Monitor file for changes. Lines that do not correspond to events for
+    # display-info are ignored and not sent to stderr: each user might
+    # generate files in the cache directory, and a filename with a line break
+    # would otherwise put lines of the user's choosing into the journal.
+    while read -r -u "$events" _ _ file; do
         [[ "$file" == "display-info" ]] || continue
         sleep 0.1
         echo "<6>display-info changed – reprocessing (session)..."
         apply_scale
-    done < <(
-        inotifywait -q -m -e close_write,create,move --format '%w %e %f' "$CACHE_DIR"
-    )
+    done
+
+    # Once the watch is in place, inotifywait writes no message of its own
+    # except a fatal error, after which it ends, and the loop above ignores
+    # that line just as it does every line that is not an event for
+    # display-info. The loop concludes alongside inotifywait, as it does
+    # right after the first pass if the watch could not be set up, so the
+    # daemon itself reports the termination and fails, which lets
+    # Restart=on-failure restart it.
+    echo "<3>inotifywait has ended – display-info is no longer watched"
+    exit 1
 }
 
 # Sourcing this file, as the tests do, defines the functions without starting

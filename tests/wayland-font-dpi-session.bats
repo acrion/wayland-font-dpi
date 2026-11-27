@@ -118,26 +118,67 @@ applied() {
     grep -qx "set org.gnome.desktop.interface text-scaling-factor $1" "$GSETTINGS_LOG" 2>/dev/null
 }
 
-reprocessed() {
-    local n
-    n=$(grep -c 'display-info changed' "$DAEMON_LOG" 2>/dev/null) || true
-    echo "${n:-0}"
+# Inserts a placeholder ahead of inotifywait that pauses for the given
+# number of seconds before launching the actual process, mirroring how watch
+# initialization can be delayed on a heavily loaded machine. A daemon
+# reading display-info before its watch is established misses every
+# replacement during that time.
+slow_inotifywait() {
+    local real
+    real=$(type -P inotifywait)
+    printf '#!/bin/sh\nsleep %s\nexec "%s" "$@"\n' "$1" "$real" > "$STUBS/inotifywait"
+    chmod +x "$STUBS/inotifywait"
 }
 
-# The daemon only notices changes once its inotifywait has begun
-# monitoring, which happens shortly after its first pass. Publish again
-# until it reacts.
-publish_until_reprocessed() {
-    local before _
-    before=$(reprocessed)
-    for _ in {1..20}; do
-        publish "$1"
-        for _ in {1..5}; do
-            (( $(reprocessed) > before )) && return 0
-            sleep 0.1
-        done
-    done
-    return 1
+# Acts as a substitute for inotifywait when the maximum number of inotify
+# watches allowed per user has been exhausted, and then fails, producing the
+# same messages that the real one outputs in that case.
+exhausted_inotify_watches() {
+    cat > "$STUBS/inotifywait" <<'STUB'
+#!/bin/sh
+for dir; do :; done
+echo "Setting up watches." >&2
+echo "Failed to watch $dir; upper limit on inotify watches reached!" >&2
+echo "Please increase the amount of inotify watches allowed per user via \`/proc/sys/fs/inotify/max_user_watches'." >&2
+exit 1
+STUB
+    chmod +x "$STUBS/inotifywait"
+}
+
+# Acts as a substitute for inotifywait that sets up its watch and then
+# terminates, conveying the message the genuine version outputs when reading
+# from inotify results in end-of-file.
+inotifywait_ending_after_setup() {
+    cat > "$STUBS/inotifywait" <<'STUB'
+#!/bin/sh
+echo "Setting up watches." >&2
+echo "Watches established." >&2
+echo "Inotify reported end-of-file.  Possibly too many events occurred at once." >&2
+exit 1
+STUB
+    chmod +x "$STUBS/inotifywait"
+}
+
+# Inserts a placeholder before inotifywait that announces the watch has been
+# established using different wording than "Watches established.", in
+# anticipation of a later release. It creates $WATCH_READY at that instant,
+# enabling a test to determine from when onward an event is reported.
+reworded_inotifywait() {
+    local real
+    real=$(type -P inotifywait)
+    WATCH_READY="$BATS_TEST_TMPDIR/watch-ready"
+    cat > "$STUBS/inotifywait" <<STUB
+#!/bin/sh
+"$real" "\$@" 2>&1 | while IFS= read -r line; do
+    if [ "\$line" = "Watches established." ]; then
+        echo "All watches are in place."
+        : > "$WATCH_READY"
+    else
+        printf '%s\n' "\$line"
+    fi
+done
+STUB
+    chmod +x "$STUBS/inotifywait"
 }
 
 @test "applies the text-scaling factor of the display with the most pixels" {
@@ -222,12 +263,111 @@ publish_until_reprocessed() {
     start_daemon
     wait_until applied 1.465
 
-    publish_until_reprocessed ''
+    publish ''
     wait_until grep -q 'no enabled output' "$DAEMON_LOG"
 
     # Only a daemon that survived the empty file can apply the next one.
-    publish_until_reprocessed $'DP-3 105.51 1920 1080\n'
+    publish $'DP-3 105.51 1920 1080\n'
     wait_until applied 1.099
+}
+
+# The daemon read display-info and started inotifywait only afterwards,
+# meaning a replacement during that interval went unnoticed.
+# wayland-display-info up to 1.0.9 rewrote the file at the next hotplug event
+# regardless; starting from 1.0.10, it replaces the file solely when the
+# content changes, and the old factor then stayed until the next real change.
+# An inotifywait requiring a second to establish its watch, which can
+# occur on a heavily loaded machine, widens that window sufficiently for a
+# replacement right after the first pass to always fall within it.
+@test "a replacement right after the first pass is applied, however slowly the watch starts" {
+    slow_inotifywait 1
+    publish $'DP-5 140.68 5120 2160\n'
+    start_daemon
+    wait_until applied 1.465
+
+    publish $'DP-3 105.51 1920 1080\n'
+
+    wait_until applied 1.099
+}
+
+# Waiting for the watch hinges on the precise phrasing of "Watches
+# established.", which the inotifywait manual displays in its examples but does
+# not promise. A later release that words it differently would hold the daemon
+# back before its first pass, and every event line, including the file name,
+# would be forwarded to the journal. The first event demonstrates equally well
+# that the watch has been established.
+@test "the first event ends the wait for a watch announced in other words" {
+    reworded_inotifywait
+    publish $'DP-5 140.68 5120 2160\n'
+    start_daemon
+    wait_until test -e "$WATCH_READY"
+
+    # Any new file in the cache directory makes the first event. Unlike a
+    # replacement of display-info, which starts a second pass, it is followed
+    # solely by the first pass.
+    touch "$CACHE/unrelated"
+
+    wait_until applied 1.465
+    [[ $(< "$DAEMON_LOG") != *"$CACHE/ "* ]]
+}
+
+# inotifywait runs without the -q flag, as only then does it report that its
+# watch has been established, and its stderr is merged into the event stream.
+# What it conveys there regarding a watch it fails to set up must still make it
+# to the journal: all programs of a user that watch files share the inotify
+# watches allowed per user, and once they are exhausted, this complaint is the
+# sole indication of why the scaling no longer follows the displays.
+@test "inotifywait's complaint about a watch it cannot set up reaches the journal" {
+    exhausted_inotify_watches
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session main
+
+    [[ $output == *"Failed to watch $CACHE; upper limit on inotify watches reached!"* ]]
+}
+
+# inotifywait used to run with the -q flag, which kept its routine messages
+# from the journal. Without -q, it announces on each start that it is setting
+# up its watch and that the watch has been established; unlike a complaint
+# regarding a watch it cannot set up, neither message provides any useful
+# information to a reader of the journal.
+@test "a normal start writes nothing from inotifywait to the journal" {
+    publish $'DP-5 140.68 5120 2160\n'
+    start_daemon
+    wait_until applied 1.465
+
+    [[ $(< "$DAEMON_LOG") != *"Setting up watches."* ]]
+    [[ $(< "$DAEMON_LOG") != *"Watches established."* ]]
+}
+
+# A daemon whose attempt to set up a watch failed read display-info once and
+# ended with exit status 0, beyond the reach of Restart=on-failure. Apart
+# from inotifywait's complaint, the journal did not say that the scaling
+# would no longer follow the displays.
+@test "a watch that cannot be set up is reported as an error and fails the daemon" {
+    exhausted_inotify_watches
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session main
+
+    [[ $status -eq 1 ]]
+    [[ $output == *"<3>inotifywait has ended – display-info is no longer watched"* ]]
+}
+
+# Since its stderr is merged into the event stream, the event loop ignores what
+# inotifywait writes once its watch is established: solely a fatal error, such
+# as "Inotify reported end-of-file.  Possibly too many events occurred at
+# once.", followed by termination. The daemon then ended with status 0, which
+# Restart=on-failure does not catch, and the journal no longer said why the
+# scaling stopped following the displays.
+@test "an inotifywait that ends is reported as an error and fails the daemon" {
+    inotifywait_ending_after_setup
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session main
+
+    [[ $status -eq 1 ]]
+    [[ $output == *"<3>inotifywait has ended – display-info is no longer watched"* ]]
 }
 
 @test "a DPI of inf keeps the scaling and warns" {
