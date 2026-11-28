@@ -27,7 +27,13 @@ setup() {
     # beginning with the schema default, and outputs it in the same manner
     # that gsettings prints a double: 1.465 as 1.4650000000000001, and 1
     # as 1.0. `GSETTINGS_NO_SCHEMA` causes it to fail just as gsettings does
-    # when the schema is not installed.
+    # when the schema is not installed. It reports the key's range as gsettings
+    # does, from 0.5 to 3.0 unless `GSETTINGS_MIN` and `GSETTINGS_MAX` define
+    # different bounds, and rejects a factor falling outside that range with the
+    # exact message gsettings gives. `GSETTINGS_LOSES_SET` causes set to
+    # conclude with status 0 even though the factor never arrives, just as with
+    # GSETTINGS_BACKEND=memory, and set writes `GSETTINGS_SET_SAYS` to stderr,
+    # where gsettings prints a warning from GLib.
     echo 1.0 > "$GSETTINGS_FACTOR"
     export GSETTINGS_LOG GSETTINGS_FACTOR
     cat > "$STUBS/gsettings" <<'STUB'
@@ -37,9 +43,17 @@ if [ -n "${GSETTINGS_NO_SCHEMA:-}" ]; then
     echo "No such schema “$2”" >&2
     exit 1
 fi
+min=${GSETTINGS_MIN:-0.5} max=${GSETTINGS_MAX:-3.0}
 case "$1" in
+    range) echo "range d $min $max" ;;
     get) awk '{ s = sprintf("%.17g", $1); if (s !~ /\./) s = s ".0"; print s }' "$GSETTINGS_FACTOR" ;;
-    set) printf '%s\n' "$4" > "$GSETTINGS_FACTOR" ;;
+    set)
+        if ! awk -v f="$4" -v lo="$min" -v hi="$max" 'BEGIN { exit !(f + 0 >= lo + 0 && f + 0 <= hi + 0) }'; then
+            echo "The provided value is outside of the valid range" >&2
+            exit 1
+        fi
+        if [ -n "${GSETTINGS_SET_SAYS:-}" ]; then printf '%s\n' "$GSETTINGS_SET_SAYS" >&2; fi
+        if [ -z "${GSETTINGS_LOSES_SET:-}" ]; then printf '%s\n' "$4" > "$GSETTINGS_FACTOR"; fi ;;
 esac
 STUB
     # The systemctl stub serves the systemd user environment from a file, so
@@ -243,6 +257,156 @@ STUB
 
     [[ $status -eq 0 ]]
     applied 1.465
+}
+
+# gsettings set used to run with `2>/dev/null || true`, and the journal recorded
+# "Applied" following every attempt, even those rejected by gsettings: without
+# the schema, or for a factor outside the range of the key. A reader then saw a
+# factor reported as applied that was never in effect, and found nothing
+# explaining why.
+@test "a factor gsettings refuses is reported as a warning with its message, and the daemon keeps running" {
+    publish $'DP-5 140.68 5120 2160\n'
+
+    GSETTINGS_NO_SCHEMA=1 run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<4>Could not set GTK text-scaling factor 1.465: No such schema “org.gnome.desktop.interface” (line: DP-5 140.68 5120 2160)"* ]]
+    [[ $output != *"Applied"* ]]
+}
+
+# gsettings set ends with status 0 even though the factor never arrives,
+# whether using GSETTINGS_BACKEND=memory or dconf when it fails to commit the
+# change. Its status by itself would indicate the factor as applied; only upon
+# reading it back does one discover that the old factor remains in effect.
+@test "a factor that does not arrive although gsettings set succeeds is reported as a warning" {
+    publish $'DP-5 140.68 5120 2160\n'
+
+    GSETTINGS_LOSES_SET=1 run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<4>Could not set GTK text-scaling factor 1.465: gsettings set ended with status 0, but gsettings get returns 1.0 (line: DP-5 140.68 5120 2160)"* ]]
+    [[ $output != *"Applied"* ]]
+}
+
+# Without a session bus, gsettings set ends with status 0, the factor fails to
+# arrive, and the only indication of why is the warning GLib prints. GLib starts
+# it with an empty line, as shown below. If passed along unchanged, the warning
+# would take a journal entry of its own, lacking the priority of the daemon's
+# message, and the daemon's entry would terminate with a colon.
+@test "a warning gsettings prints across several lines stays in the entry of the daemon's warning" {
+    publish $'DP-5 140.68 5120 2160\n'
+
+    GSETTINGS_LOSES_SET=1 GSETTINGS_SET_SAYS=$'\n(process:4711): dconf-WARNING **: 18:17:33.766: failed to commit changes to dconf: Cannot autolaunch D-Bus without X11 $DISPLAY' \
+        run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == "<4>Could not set GTK text-scaling factor 1.465: (process:4711): dconf-WARNING **: 18:17:33.766: failed to commit changes to dconf: Cannot autolaunch D-Bus without X11 \$DISPLAY; gsettings set ended with status 0, but gsettings get returns 1.0 (line: DP-5 140.68 5120 2160)" ]]
+}
+
+# The key's range extends up to 3.0, whereas a 13- or 14-inch panel with a width
+# of 3840 pixels results in a factor ranging from approximately 3.28 to 3.63.
+# gsettings refused such a value, yet the daemon still reported it as applied.
+@test "a factor above the range of the key is capped to its maximum, and the message names the computed one" {
+    publish $'eDP-1 337.93 3840 2400\n'
+
+    run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 3.0
+    [[ $output == *"<5>Applied GTK text-scaling factor 3.0 (computed 3.520, capped to the key's range 0.5 to 3.0)"* ]]
+}
+
+# The key's range starts at 0.5, and a 65-inch television with a resolution
+# of 1920 by 1080 pixels yields 0.353. bc prints the computed factor
+# excluding its leading zero.
+@test "a factor below the range of the key is capped to its minimum" {
+    publish $'HDMI-A-1 33.89 1920 1080\n'
+
+    run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 0.5
+    [[ $output == *"<5>Applied GTK text-scaling factor 0.5 (computed .353, capped to the key's range 0.5 to 3.0)"* ]]
+}
+
+# The range includes its bounds, and gsettings accepts a factor of exactly 3.000
+# or .500. The daemon detects a capped factor through a change in its text,
+# meaning a factor positioned at a bound must come back as computed: substituted
+# with the bound as gsettings prints it, 3.0 or 0.5, it would be reported as
+# capped even though the capping had no effect.
+@test "a factor exactly on a bound of the range is not reported as capped" {
+    publish $'eDP-1 288.00 3840 2160\n'
+
+    run session apply_scale
+
+    [[ $output == "<5>Applied GTK text-scaling factor 3.000 (line: eDP-1 288.00 3840 2160)" ]]
+
+    publish $'HDMI-A-1 48.00 1920 1080\n'
+
+    run session apply_scale
+
+    [[ $output == "<5>Applied GTK text-scaling factor .500 (line: HDMI-A-1 48.00 1920 1080)" ]]
+}
+
+# The capped factor is what gsettings holds afterwards. Compared to the
+# factor as computed, it would differ at each pass on a panel such as the one
+# below, and the factor would be set anew and reported as applied each time.
+@test "a capped factor already in effect is neither set again nor reported as applied" {
+    publish $'eDP-1 337.93 3840 2400\n'
+    session apply_scale
+    publish $'eDP-1 337.93 3840 2400\n'
+
+    run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<6>GTK text-scaling factor 3.0 (computed 3.520, capped to the key's range 0.5 to 3.0) already set"* ]]
+    [[ $output != *"Applied"* ]]
+    [[ $(grep -c '^set ' "$GSETTINGS_LOG") -eq 1 ]]
+}
+
+# A factor that has been capped can fail to arrive just like any other, for
+# instance when dconf is unable to commit it without a session bus. The
+# warning then names both the computed factor and the range, as the other two
+# messages do. Without those details, it would name 3.0 for a panel that
+# yields 3.520, and a reader of the journal would be unable to determine the
+# origin of the 3.0.
+@test "the warning about a capped factor that cannot be set names the computed one" {
+    publish $'eDP-1 337.93 3840 2400\n'
+
+    GSETTINGS_LOSES_SET=1 run session apply_scale
+
+    [[ $status -eq 0 ]]
+    [[ $output == *"<4>Could not set GTK text-scaling factor 3.0 (computed 3.520, capped to the key's range 0.5 to 3.0): gsettings set ended with status 0, but gsettings get returns 1.0 (line: eDP-1 337.93 3840 2400)"* ]]
+}
+
+# The range is retrieved via gsettings range instead of being written into the
+# daemon, ensuring the daemon adheres to whichever schema is currently
+# installed. The stub reports 0.5 to 3.0, the range defined in
+# gsettings-desktop-schemas, unless GSETTINGS_MIN and GSETTINGS_MAX specify
+# alternative bounds, so bounds written into the daemon would pass every other
+# test. Both bounds differ from 0.5 and 3.0 here, and the message names both.
+@test "a factor is capped to the range gsettings reports for the key" {
+    publish $'eDP-1 337.93 3840 2400\n'
+
+    GSETTINGS_MIN=1.0 GSETTINGS_MAX=2.0 run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 2.0
+    [[ $output == *"<5>Applied GTK text-scaling factor 2.0 (computed 3.520, capped to the key's range 1.0 to 2.0)"* ]]
+}
+
+# The range is read from the schema, so without the schema there is no range to
+# cap to. The factor is then tried as computed, and the attempt fails with the
+# warning from gsettings, rather than being capped to bounds the daemon would
+# have to assume.
+@test "a factor is not capped when the range of the key cannot be read" {
+    publish $'eDP-1 337.93 3840 2400\n'
+
+    GSETTINGS_NO_SCHEMA=1 run session apply_scale
+
+    [[ $status -eq 0 ]]
+    applied 3.520
+    [[ $output == *"<4>Could not set GTK text-scaling factor 3.520: No such schema “org.gnome.desktop.interface”"* ]]
 }
 
 # wayland-display-info writes an empty display-info when no output is enabled,

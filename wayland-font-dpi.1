@@ -77,7 +77,15 @@ ELECTRON_OZONE_PLATFORM_HINT, MOZ_ENABLE_WAYLAND, MOZ_DISABLE_WAYLAND
 The following GTK setting is applied immediately without logout:
 .TP
 .B org.gnome.desktop.interface text-scaling-factor
-Scales both text and graphical UI elements in GTK applications
+Scales both text and graphical UI elements in GTK applications.
+The factor corresponds to the DPI of the display with the most pixels, divided by 96,
+capped to the range permitted by the key (0.5 to 3.0 in gsettings-desktop-schemas),
+which
+.B wayland-font-dpi-session
+retrieves via
+.B gsettings range
+every time it computes the factor,
+even if it subsequently only reports that factor as already set.
 .SH EXAMPLES
 Check service status:
 .PP

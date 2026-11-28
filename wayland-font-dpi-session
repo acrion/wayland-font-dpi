@@ -42,8 +42,24 @@ same_factor() {
     awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 == b + 0) }'
 }
 
+# Prints the factor $1 capped to the range between $2 and $3. A factor lying
+# within the range returns precisely as it was input, enabling the caller to
+# determine from the text whether it was capped.
+cap_factor() {
+    awk -v f="$1" -v lo="$2" -v hi="$3" 'BEGIN { if (f + 0 < lo + 0) f = lo; else if (f + 0 > hi + 0) f = hi; print f }'
+}
+
+# Joins the non-empty lines of $1 using "; ". The journal records each line of
+# the daemon's output as a separate entry, and only the first one carries the
+# priority prefix. GLib starts every warning it prints with an empty line,
+# meaning a warning from gsettings would otherwise be stored as an individual
+# entry at the default priority.
+one_line() {
+    awk 'NF { printf "%s%s", sep, $0; sep = "; " }' <<< "$1"
+}
+
 apply_scale() {
-    local best_line dpi width height scale current
+    local best_line dpi width height computed scale factor range min max current said
 
     # Choose line with highest pixel count (width×height)
     if [[ -r $CACHE_FILE ]]; then
@@ -70,7 +86,27 @@ apply_scale() {
         return 0
     fi
 
-    scale=$(bc -l <<< "scale=3; $dpi / $REFERENCE_DPI")
+    computed=$(bc -l <<< "scale=3; $dpi / $REFERENCE_DPI")
+
+    # gsettings set rejects a factor falling outside the permitted range of the
+    # key, 0.5 to 3.0 in gsettings-desktop-schemas, and a 13- or 14-inch panel
+    # with a width of 3840 pixels yields a factor ranging from approximately
+    # 3.28 to 3.63. The factor is therefore capped to that range, which is read
+    # from the schema on every pass rather than written down here. Capping
+    # occurs prior to the comparison below, since the capped factor is the one
+    # gsettings holds afterwards: if compared as computed, the factor on such a
+    # panel would differ at every pass and be set anew each time. A range that
+    # cannot be read, for instance without the schema, leaves the factor as
+    # computed, and setting it then fails with its warning.
+    scale=$computed factor=$computed
+    range=$(gsettings range org.gnome.desktop.interface text-scaling-factor 2>/dev/null) || true
+    if [[ $range =~ ^range\ d\ ([^ ]+)\ ([^ ]+)$ ]]; then
+        min=${BASH_REMATCH[1]} max=${BASH_REMATCH[2]}
+        scale=$(cap_factor "$computed" "$min" "$max")
+        if [[ $scale != "$computed" ]]; then
+            factor="$scale (computed $computed, capped to the key's range $min to $max)"
+        fi
+    fi
 
     # The factor is set solely when it differs from the one currently in
     # effect, as a pass frequently encounters the factor already in effect:
@@ -84,12 +120,24 @@ apply_scale() {
     # on.
     current=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null) || true
     if same_factor "$current" "$scale"; then
-        echo "<6>GTK text-scaling factor $scale already set (line: $best_line)"
+        echo "<6>GTK text-scaling factor $factor already set (line: $best_line)"
         return 0
     fi
 
-    gsettings set org.gnome.desktop.interface text-scaling-factor "$scale" 2>/dev/null || true
-    echo "<5>Applied GTK text-scaling factor $scale (line: $best_line)"
+    # gsettings set may conclude with status 0 even though the factor never
+    # arrives: when GSETTINGS_BACKEND=memory, or when dconf fails to commit the
+    # change, for example without a session bus. The factor is considered
+    # applied solely once gsettings get returns it. Otherwise, the warning
+    # carries what gsettings said, and the daemon proceeds.
+    if said=$(gsettings set org.gnome.desktop.interface text-scaling-factor "$scale" 2>&1); then
+        current=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null) || true
+        if same_factor "$current" "$scale"; then
+            echo "<5>Applied GTK text-scaling factor $factor (line: $best_line)"
+            return 0
+        fi
+        said+=$'\n'"gsettings set ended with status 0, but gsettings get returns $current"
+    fi
+    echo "<4>Could not set GTK text-scaling factor $factor: $(one_line "$said") (line: $best_line)"
 }
 
 # The desktop associated with the session visible on screen, queried from

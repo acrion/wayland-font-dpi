@@ -187,6 +187,8 @@ DPI = sqrt(width_px² + height_px²) / sqrt(width_mm²/25.4² + height_mm²/25.4
 scale = actual_DPI / 96
 ```
 
+The GTK text-scaling factor is this scale, capped to the range permitted by the `org.gnome.desktop.interface text-scaling-factor` key – 0.5 to 3.0 in gsettings-desktop-schemas. The session service reads that range via `gsettings range` each time it computes the factor, even when it then only reports that factor as already set. A 13- or 14-inch panel with a width of 3840 pixels results in a value of approximately 3.28 to 3.63, thus receiving 3.0 for GTK, while `QT_SCALE_FACTOR` and `_JAVA_OPTIONS` keep the full scale.
+
 ### Live Session Updates
 
 The root service attempts to propagate variables to running sessions using:
