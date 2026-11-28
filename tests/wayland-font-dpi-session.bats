@@ -225,6 +225,26 @@ seconds() {
     fi
 }
 
+# Prints the exit statuses specified by the user unit in
+# RestartPreventExitStatus=, separated by spaces: systemd does not restart the
+# daemon after any of them, regardless of what Restart= specifies. Repeated
+# assignments are merged, as systemd does. Only numeric statuses are recognized,
+# which is how the unit lists them; a status name, a signal name, or an empty
+# assignment, following which systemd forgets the previously assigned statuses,
+# results in the test failing instead of being misread.
+restart_prevented() {
+    local value more statuses=()
+    while IFS= read -r value; do
+        if [[ ! $value =~ ^[0-9]+([[:space:]]+[0-9]+)*$ ]]; then
+            echo "exit statuses not understood: '$value'" >&2
+            return 1
+        fi
+        read -ra more <<< "$value"
+        statuses+=("${more[@]}")
+    done < <(unit_setting Service RestartPreventExitStatus)
+    echo "${statuses[*]}"
+}
+
 @test "applies the text-scaling factor of the display with the most pixels" {
     publish $'DP-3 105.51 1920 1080\nDP-5 140.68 5120 2160\n'
 
@@ -535,17 +555,37 @@ seconds() {
 }
 
 # A daemon whose attempt to set up a watch failed read display-info once and
-# ended with exit status 0, beyond the reach of Restart=on-failure. Apart
-# from inotifywait's complaint, the journal did not say that the scaling
-# would no longer follow the displays.
+# ended with exit status 0, and systemd did not list it as having failed.
+# Apart from inotifywait's complaint, the journal did not say that the
+# scaling would no longer follow the displays.
 @test "a watch that cannot be set up is reported as an error and fails the daemon" {
     exhausted_inotify_watches
     publish $'DP-5 140.68 5120 2160\n'
 
     run session main
 
-    [[ $status -eq 1 ]]
+    [[ $status -ne 0 ]]
     [[ $output == *"<3>inotifywait has ended – display-info is no longer watched"* ]]
+}
+
+# A daemon whose watch could not be set up concluded with status 1, just as one
+# whose watch has ended does, so Restart=on-failure restarted it, and every
+# start encountering the same root cause, such as the inotify watches allowed
+# per user being exhausted, failed once more and wrote the identical error to
+# the journal. The start limit ends such a run only when every start fails
+# within nine seconds, and a start may initially wait DESKTOP_WAIT_SECONDS for a
+# desktop. With a status of its own, which the unit lists in
+# RestartPreventExitStatus=, systemd does not restart the daemon for this cause
+# at all, regardless of how long the start took.
+@test "a watch that cannot be set up fails the daemon with a status the unit does not restart" {
+    exhausted_inotify_watches
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session main
+
+    local prevented
+    prevented=$(restart_prevented)
+    [[ " $prevented " == *" $status "* ]]
 }
 
 # Since its stderr is merged into the event stream, the event loop ignores what
@@ -564,8 +604,27 @@ seconds() {
     [[ $output == *"<3>inotifywait has ended – display-info is no longer watched"* ]]
 }
 
-# A daemon that fails on every start, for example due to no inotify instance
-# remaining for its watch, was repeatedly restarted every three seconds
+# A watch that has ended was previously established, and a new start may set it
+# up again, for instance after inotify reported end-of-file, potentially due to
+# an excessive number of events occurring simultaneously. Its status must
+# therefore be distinct from that of a watch that could not be set up and must
+# remain outside RestartPreventExitStatus=, ensuring that Restart=on-failure
+# triggers the daemon's restart following its termination.
+@test "an inotifywait that ends fails the daemon with a status the unit restarts" {
+    inotifywait_ending_after_setup
+    publish $'DP-5 140.68 5120 2160\n'
+
+    run session main
+
+    local prevented
+    prevented=$(restart_prevented)
+    [[ $status -ne 0 ]]
+    [[ " $prevented " != *" $status "* ]]
+    [[ $(unit_setting Service Restart) == on-failure ]]
+}
+
+# A daemon that fails on every start, for example because its watch ends
+# immediately after being set up, was repeatedly restarted every three seconds
 # indefinitely, generating an error in the journal each time. systemd refuses a
 # start only when the number of starts within StartLimitIntervalSec exceeds
 # StartLimitBurst, and the unit left that interval at systemd's default of ten
@@ -667,6 +726,26 @@ seconds() {
     start_daemon env -u XDG_CURRENT_DESKTOP TEST_DESKTOP_WAIT=1
 
     wait_until applied 1.465
+}
+
+# current_desktop counted its attempts using `_`, which refers to bash's `$_`
+# and gets overwritten by every command: `sleep 1` left 1 in it, and the
+# subsequent increment turned that into 2, causing a wait exceeding two seconds
+# to never conclude. When neither logind nor the user environment reported a
+# desktop, the daemon then waited forever instead of proceeding with an empty
+# name after DESKTOP_WAIT_SECONDS. The test "applies the scaling when
+# XDG_CURRENT_DESKTOP is not imported in time" waits for one second, and at
+# that point the loop ended regardless. Each attempt asks the user environment
+# once and then sleeps for a second, so the number of attempts equals the
+# number of seconds waited.
+@test "the wait for a desktop ends after DESKTOP_WAIT_SECONDS, also for more than two seconds" {
+    unset XDG_CURRENT_DESKTOP
+
+    TEST_DESKTOP_WAIT=3 run session current_desktop
+
+    [[ $status -eq 0 ]]
+    [[ -z $output ]]
+    [[ $(grep -c 'show-environment' "$SYSTEMCTL_LOG") -eq 3 ]]
 }
 
 # systemd exports USER to user services, but under `set -u` the script must

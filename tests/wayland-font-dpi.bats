@@ -309,7 +309,9 @@ STUB
 
 # An output with a physical height of 0 mm made wayland-display-info up to
 # 1.0.8 write a DPI of "inf". process_display_info returned 1 on it, so the
-# service ended and systemd restarted it.
+# service ended, and because its unit sets no Restart=, it remained stopped
+# until the next boot. Until then, /etc/environment no longer followed the
+# displays.
 @test "a DPI of inf keeps the environment file and warns" {
     publish $'DP-5 140.68 5120 2160\n'
     root_service process_display_info

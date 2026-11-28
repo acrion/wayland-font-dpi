@@ -12,6 +12,7 @@ StartLimitBurst=5
 Type=simple
 ExecStart=/usr/lib/wayland-font-dpi/wayland-font-dpi-session
 Restart=on-failure
+RestartPreventExitStatus=71
 RestartSec=3s
 StandardOutput=journal
 StandardError=journal

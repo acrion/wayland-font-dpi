@@ -79,9 +79,13 @@ apply_scale() {
 
     # Releases of wayland-display-info up to 1.0.8 write "inf" for an output
     # that reports a physical height of 0 mm. Nothing can be scaled for such a
-    # line, and if the daemon were to terminate, systemd would give up on it
-    # after five starts within a minute, so the scaling would no longer follow
-    # the displays.
+    # line, and if the daemon were to terminate, each subsequent restart would
+    # read the identical line and terminate once more. Should every start fail
+    # promptly, systemd would give up on the daemon after five starts within a
+    # minute, so the scaling would no longer follow the displays; if each start
+    # instead waited DESKTOP_WAIT_SECONDS for a desktop, the start limit would
+    # never be reached, and systemd would continue restarting the daemon
+    # indefinitely.
     if ! usable_dpi "$dpi"; then
         echo "<4>display-info has no usable DPI value – keeping current scaling (line: $best_line)"
         return 0
@@ -161,8 +165,8 @@ session_desktop() {
 # variable, thus both sources are asked for up to DESKTOP_WAIT_SECONDS. A
 # compositor that sets neither gets an empty name after that time has passed.
 current_desktop() {
-    local _ value
-    for (( _ = 0; _ < DESKTOP_WAIT_SECONDS; _++ )); do
+    local waited value
+    for (( waited = 0; waited < DESKTOP_WAIT_SECONDS; waited++ )); do
         value=$(session_desktop) || true
         if [[ -n ${value:-} ]]; then
             echo "$value"
@@ -193,7 +197,7 @@ is_cosmic() {
 }
 
 main() {
-    local desktop events line file
+    local desktop events line file watching=
 
     # Don't run for display manager users
     [[ ${USER:-} =~ ^(lightdm|gdm|sddm)$ ]] && exit 0
@@ -229,7 +233,10 @@ main() {
         inotifywait -m -e close_write,create,move --format '%w %e %f' "$CACHE_DIR" 2>&1
     )
     while IFS= read -r -u "$events" line; do
-        [[ $line == "Watches established." || $line == "$CACHE_DIR/ "* ]] && break
+        if [[ $line == "Watches established." || $line == "$CACHE_DIR/ "* ]]; then
+            watching=1
+            break
+        fi
         [[ $line == "Setting up watches." ]] || printf '%s\n' "$line" >&2
     done
 
@@ -251,9 +258,16 @@ main() {
     # that line just as it does every line that is not an event for
     # display-info. The loop concludes alongside inotifywait, as it does
     # right after the first pass if the watch could not be set up, so the
-    # daemon itself reports the termination and fails, which lets
-    # Restart=on-failure restart it.
+    # daemon itself reports the termination and fails. After a watch that
+    # has ended, Restart=on-failure restarts it. A watch that could not be
+    # set up ends it with status 71 instead, EX_OSERR in sysexits.h, which
+    # the unit lists in RestartPreventExitStatus=, so that systemd does not
+    # restart it for this cause, regardless of how long the start took: a
+    # new start would most likely fail in the same way, and the start limit
+    # ends a run of restarts only when each start fails quickly, whereas a
+    # start may spend DESKTOP_WAIT_SECONDS waiting for a desktop.
     echo "<3>inotifywait has ended – display-info is no longer watched"
+    [[ -n $watching ]] || exit 71
     exit 1
 }
 

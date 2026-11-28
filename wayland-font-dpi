@@ -135,7 +135,9 @@ process_display_info() {
 
     # Releases of wayland-display-info up to 1.0.8 write "inf" for an output
     # that reports a physical height of 0 mm. Nothing can be scaled for such a
-    # line, and ending the service would only make systemd restart it.
+    # line, and if the service were to end, it would remain stopped until the
+    # next boot, because its unit sets no Restart=, meaning /etc/environment
+    # would no longer follow the displays.
     if ! usable_dpi "$dpi"; then
         echo "<4>display-info has no usable DPI value – keeping ${CONFIG_FILE} (line: $best_line)"
         return 0
