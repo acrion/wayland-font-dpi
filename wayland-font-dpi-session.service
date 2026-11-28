@@ -5,13 +5,14 @@ PartOf=graphical-session.target
 ConditionUser=!lightdm
 ConditionUser=!gdm
 ConditionUser=!sddm
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=/usr/lib/wayland-font-dpi/wayland-font-dpi-session
 Restart=on-failure
 RestartSec=3s
-StartLimitBurst=5
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=wayland-font-dpi

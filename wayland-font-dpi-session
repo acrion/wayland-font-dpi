@@ -79,8 +79,9 @@ apply_scale() {
 
     # Releases of wayland-display-info up to 1.0.8 write "inf" for an output
     # that reports a physical height of 0 mm. Nothing can be scaled for such a
-    # line, and ending the daemon would only cause systemd to restart it every
-    # three seconds.
+    # line, and if the daemon were to terminate, systemd would give up on it
+    # after five starts within a minute, so the scaling would no longer follow
+    # the displays.
     if ! usable_dpi "$dpi"; then
         echo "<4>display-info has no usable DPI value – keeping current scaling (line: $best_line)"
         return 0

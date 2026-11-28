@@ -3,6 +3,7 @@
 # bats tests
 
 SCRIPT="$BATS_TEST_DIRNAME/../wayland-font-dpi-session"
+UNIT="$BATS_TEST_DIRNAME/../wayland-font-dpi-session.service"
 
 setup() {
     CACHE="$BATS_TEST_TMPDIR/cache"
@@ -193,6 +194,35 @@ reworded_inotifywait() {
 done
 STUB
     chmod +x "$STUBS/inotifywait"
+}
+
+# Prints the value that the user unit assigns to the key $2 within its
+# section [$1], one line per assignment, and produces nothing when the
+# section leaves the key unset. As systemd does, it ignores whitespace at the
+# start and end of a line and around the `=`.
+unit_setting() {
+    awk -v section="[$1]" -v key="$2" '
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        /^\[/ { inside = ($0 == section); next }
+        inside && (eq = index($0, "=")) {
+            name = substr($0, 1, eq - 1); sub(/[[:space:]]+$/, "", name)
+            value = substr($0, eq + 1); sub(/^[[:space:]]+/, "", value)
+            if (name == key) print value
+        }
+    ' "$UNIT"
+}
+
+# Prints the time span $1 in seconds. It understands only a whole number of
+# seconds, with or without the `s` unit, which is how the user unit expresses
+# its time spans; any other format causes the test to fail rather than being
+# misread.
+seconds() {
+    if [[ $1 =~ ^([0-9]+)s?$ ]]; then
+        echo "${BASH_REMATCH[1]}"
+    else
+        echo "time span not understood: '$1'" >&2
+        return 1
+    fi
 }
 
 @test "applies the text-scaling factor of the display with the most pixels" {
@@ -532,6 +562,68 @@ STUB
 
     [[ $status -eq 1 ]]
     [[ $output == *"<3>inotifywait has ended – display-info is no longer watched"* ]]
+}
+
+# A daemon that fails on every start, for example due to no inotify instance
+# remaining for its watch, was repeatedly restarted every three seconds
+# indefinitely, generating an error in the journal each time. systemd refuses a
+# start only when the number of starts within StartLimitIntervalSec exceeds
+# StartLimitBurst, and the unit left that interval at systemd's default of ten
+# seconds. With RestartSec=3s, the sixth start occurs no earlier than fifteen
+# seconds after the first, so a new interval had always begun before the limit
+# could be reached. For a part of the limit where the unit does not set its own
+# values, the test assumes systemd's defaults of ten seconds and five starts.
+# It also computes as though a failing start took no time. The limit is
+# reached only as long as a start fails within nine seconds, since five starts,
+# each followed by the three seconds of RestartSec, must fit within the sixty
+# seconds of StartLimitIntervalSec.
+@test "a daemon that fails immediately at every start reaches the start limit" {
+    local burst interval restart
+    burst=$(unit_setting Unit StartLimitBurst)
+    interval=$(unit_setting Unit StartLimitIntervalSec)
+    interval=$(seconds "${interval:-10}")
+    restart=$(seconds "$(unit_setting Service RestartSec)")
+
+    (( ${burst:-5} * restart < interval ))
+}
+
+# systemd reads both settings of the start limit in [Unit]. In [Service], where
+# StartLimitBurst previously resided, it recognizes that key solely as a legacy
+# alias, and it ignores StartLimitIntervalSec there while issuing a warning,
+# meaning that an interval configured alongside the burst would have produced
+# no effect. Upon reaching the limit, the daemon stays failed. As long as the
+# user manager continues to run, it also refuses the start initiated by a login
+# within the minute following the first failed start (start-limit-hit), and
+# only a later login, or `systemctl --user reset-failed` followed by a new
+# start, brings the daemon back.
+@test "the start limit allows five starts per minute and is set in [Unit]" {
+    [[ $(unit_setting Unit StartLimitIntervalSec) == 60 ]]
+    [[ $(unit_setting Unit StartLimitBurst) == 5 ]]
+    [[ -z $(unit_setting Service StartLimitIntervalSec) ]]
+    [[ -z $(unit_setting Service StartLimitBurst) ]]
+}
+
+# unit_setting used to read only `Key=value` from the start of a line, whereas
+# systemd additionally disregards whitespace around the `=`. A
+# `StartLimitBurst = 100` added to [Service] thus passed the check that the key
+# is absent there, even though systemd would apply it and the start limit could
+# never be reached. The shipped unit does not use this spelling, so a sample
+# unit stands in.
+@test "unit_setting ignores whitespace around the equals sign" {
+    UNIT="$BATS_TEST_TMPDIR/sample.service"
+    printf '[Unit]\nStartLimitBurst=5\n\n[Service]\nStartLimitBurst = 100\n' > "$UNIT"
+
+    [[ $(unit_setting Service StartLimitBurst) == 100 ]]
+}
+
+# systemd reads an indented section header and an indented assignment in the
+# same manner as lines beginning in the first column, so an indented
+# StartLimitBurst=100 under [Service] escaped the same check.
+@test "unit_setting ignores indentation" {
+    UNIT="$BATS_TEST_TMPDIR/sample.service"
+    printf '[Unit]\nStartLimitBurst=5\n\n  [Service]\n\tStartLimitBurst=100\n' > "$UNIT"
+
+    [[ $(unit_setting Service StartLimitBurst) == 100 ]]
 }
 
 @test "a DPI of inf keeps the scaling and warns" {
